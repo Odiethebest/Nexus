@@ -77,7 +77,7 @@ Transient  → re-produce back to same topic w/ x-retry-count++, MaxRetries=3
 Permanent  → produce to nexus.dlq.<channel>.<priority>
 ```
 
-### 2.3 Key Design Decisions (interview-ready)
+### 2.3 Key Design Decisions
 
 | Design | Rationale |
 |---|---|
@@ -120,7 +120,7 @@ Handler: `internal/metrics/summary.go:ComputeSummary`. Sourced from the local Pr
     "email": 250.0, "inapp": 250.0, "webhook": 250.0
   },
   "processing_latency_p99_ms": 38.1,    // p99 of nexus_stage_processing_duration_seconds
-  "e2e_lag_p99_seconds": 0.025,         // p99 of nexus_event_e2e_lag_seconds (résumé: "lag < 1.5s")
+  "e2e_lag_p99_seconds": 0.025,         // p99 of nexus_event_e2e_lag_seconds (target: "lag < 1.5s")
   "queue_depth": {                      // from nexus_consumer_lag_records gauge
     "email_high": 0, "email_normal": 12, "email_low": 45,
     "inapp_high": 0, "inapp_normal": 8,  "inapp_low": 20,

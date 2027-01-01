@@ -1,6 +1,6 @@
-# RUNBOOK — how to reproduce every résumé bullet
+# RUNBOOK — how to reproduce every performance target
 
-Every bullet below is backed by **live code + a Prometheus metric or a shell command**. Numbers in the "measured" columns come from a real run on the local docker compose stack (`docker compose -f deploy/docker-compose.yml up -d`), M-series laptop, 2026-07-01. Two parts of Bullet 3, at-least-once delivery and DLQ replay, are design goals that the current code does not fully meet; that section says what was measured and what does not hold.
+Every target below is backed by **live code + a Prometheus metric or a shell command**. Numbers in the "measured" columns come from a real run on the local docker compose stack (`docker compose -f deploy/docker-compose.yml up -d`), M-series laptop, 2026-07-01. Two parts of Target 3, at-least-once delivery and DLQ replay, are design goals that the current code does not fully meet; that section says what was measured and what does not hold.
 
 ---
 
@@ -27,7 +27,7 @@ go build -o bin/loadgen ./cmd/loadgen
 
 ---
 
-## Bullet 1 — Go + Kafka pipeline; partition tuning + consumer-group scaling; p99 < 50ms; consumer lag < 1.5s
+## Target 1 — Go + Kafka pipeline; partition tuning + consumer-group scaling; p99 < 50ms; consumer lag < 1.5s
 
 | Claim | Code location | How to verify | Measured on local |
 |---|---|---|---|
@@ -53,7 +53,7 @@ which is what the Grafana panel and the `< 1.5s` claim refer to:
 histogram_quantile(0.99, sum by (le, channel)(rate(nexus_event_e2e_lag_seconds_bucket[1m])))
 ```
 
-### Measured ceiling (bullet honesty)
+### Measured ceiling (honesty about the target)
 
 Measured with the real k6 script (`k6/nexus-load.js`, thresholds encode the
 claims so a bad run exits non-zero). Everything — k6 included — on one
@@ -82,7 +82,7 @@ M-series laptop, so the load generator competes with the system under test.
 
 ---
 
-## Bullet 2 — Redis cache-aside + PostgreSQL persistence; 95% by_id hit rate under load
+## Target 2 — Redis cache-aside + PostgreSQL persistence; 95% by_id hit rate under load
 
 | Claim | Code location | How to verify | Measured on local |
 |---|---|---|---|
@@ -93,7 +93,7 @@ M-series laptop, so the load generator competes with the system under test.
 
 ---
 
-## Bullet 3 — Idempotent consumers + retry-with-backoff + DLQ + graceful shutdown (design goal: at-least-once)
+## Target 3 — Idempotent consumers + retry-with-backoff + DLQ + graceful shutdown (design goal: at-least-once)
 
 > At-least-once is the goal here, not a guarantee. Errors, a restart during a slow delivery, and a crash during a retry can still lose messages, and DLQ replay does not deliver within 24 hours of the failure. Details: [Known Issues](./README.md#known-issues) in the README.
 
@@ -109,15 +109,15 @@ M-series laptop, so the load generator competes with the system under test.
 
 ---
 
-## Bullet 4 — End-to-end three-stage latency tracing + Railway zero-downtime rolling updates
+## Target 4 — End-to-end three-stage latency tracing + Railway zero-downtime rolling updates
 
 | Claim | Code location | How to verify | Measured on local |
 |---|---|---|---|
 | Stage 1 — ingest (produce path) | Histogram `nexus_stage_ingest_duration_seconds{channel,priority}` — observed inside the publisher callback in `internal/kbroker/publisher.go`. | `histogram_quantile(0.99, sum by (le)(rate(nexus_stage_ingest_duration_seconds_bucket[1m])))` or Grafana panel **Three-stage latency p99**. | 13.3 ms |
 | Stage 2 — processing (consume → commit) | Histogram `nexus_stage_processing_duration_seconds{channel}` — measured in `runner.handle` from fetch to just before commit. | Same Grafana panel, `processing p99` series. | 1–20 ms |
 | Stage 3 — delivery (dispatch call) | Histogram `nexus_stage_delivery_duration_seconds{channel}` — measured around `processor.Deliver(...)` only, isolating downstream latency from processing overhead. | Same Grafana panel, `delivery p99` series. Compare `email` vs `webhook` to tell "worker is slow" from "downstream is slow". | 0–1 ms (no SMTP/HTTP configured locally) |
-| E2E age (all stages combined) | Histogram `nexus_event_e2e_lag_seconds{channel}` — `now − x-produced-at` at pick-up time. See Bullet 1. | See Bullet 1. | 24.7 ms |
-| Railway zero-downtime rolling update | `deploy/railway.toml` / `railway.worker.toml` — restart policy + comment block explaining the flow. Kafka side: consumer-group rebalance handles partition handoff; `BlockRebalanceOnPoll` defers revocation to the next poll boundary and `OnPartitionsRevoked` then blocks it until in-flight work has finished. | **Local proxy**: `docker compose restart worker` under load, as in Bullet 3 — with the same limits: a slow delivery in progress can be lost. On Railway: watch `nexus_event_e2e_lag_seconds` p99 stay under 1.5s across a redeploy; `rpk group describe nexus.email.high` shows partitions move between the old and new member without gaps. | Rolling-restart e2e lag p99 = **395 ms** (< 1.5s) ✓ |
+| E2E age (all stages combined) | Histogram `nexus_event_e2e_lag_seconds{channel}` — `now − x-produced-at` at pick-up time. See Target 1. | See Target 1. | 24.7 ms |
+| Railway zero-downtime rolling update | `deploy/railway.toml` / `railway.worker.toml` — restart policy + comment block explaining the flow. Kafka side: consumer-group rebalance handles partition handoff; `BlockRebalanceOnPoll` defers revocation to the next poll boundary and `OnPartitionsRevoked` then blocks it until in-flight work has finished. | **Local proxy**: `docker compose restart worker` under load, as in Target 3 — with the same limits: a slow delivery in progress can be lost. On Railway: watch `nexus_event_e2e_lag_seconds` p99 stay under 1.5s across a redeploy; `rpk group describe nexus.email.high` shows partitions move between the old and new member without gaps. | Rolling-restart e2e lag p99 = **395 ms** (< 1.5s) ✓ |
 
 ---
 
@@ -132,16 +132,16 @@ M-series laptop, so the load generator competes with the system under test.
 
 ---
 
-## Grafana panels ↔ résumé bullets
+## Grafana panels ↔ performance targets
 
 Dashboard: **Nexus — Kafka pipeline** (`deploy/grafana/dashboards/nexus-kafka.json`, auto-provisioned via `dashboards.yml`).
 
 | Panel | Backs |
 |---|---|
-| Consumer lag (records) by lane | Bullet 1 (partition tuning, consumer scaling) |
-| End-to-end lag p99 (seconds) | Bullet 1 ("lag < 1.5s") |
-| DLQ backlog by lane | Bullet 3 (DLQ) |
-| Cache hit rate — scope=by_id | Bullet 2 (95%) |
-| Three-stage latency p99 (ms) | Bullet 4 (three-stage tracing) |
-| Publish rate / Processed rate / Delivery success rate | Bullets 1, 3 (throughput + delivery outcomes) |
-| Total DLQ records | Bullet 3 |
+| Consumer lag (records) by lane | Target 1 (partition tuning, consumer scaling) |
+| End-to-end lag p99 (seconds) | Target 1 ("lag < 1.5s") |
+| DLQ backlog by lane | Target 3 (DLQ) |
+| Cache hit rate — scope=by_id | Target 2 (95%) |
+| Three-stage latency p99 (ms) | Target 4 (three-stage tracing) |
+| Publish rate / Processed rate / Delivery success rate | Targets 1, 3 (throughput + delivery outcomes) |
+| Total DLQ records | Target 3 |

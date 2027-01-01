@@ -4,8 +4,8 @@
 plus cache-aside reads of recently published ids — so local and cloud runs are
 comparable.
 
-The résumé claims are encoded as k6 thresholds, so a run that misses them exits
-non-zero instead of quietly printing a number nobody checks:
+The performance targets are encoded as k6 thresholds, so a run that misses them
+exits non-zero instead of quietly printing a number nobody checks:
 
 | Threshold | Claim |
 |---|---|

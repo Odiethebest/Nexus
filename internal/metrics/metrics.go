@@ -89,7 +89,7 @@ var (
 
 	// EventE2ELag is the age of an event when a worker starts processing
 	// it — computed as (now - x-produced-at). This is the "consumer lag
-	// in seconds" figure the resume points at ("lag < 1.5s"). Distinct
+	// in seconds" figure the target refers to ("lag < 1.5s"). Distinct
 	// from ConsumerLagRecords (Kafka-side offset gap gauge).
 	EventE2ELag = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
