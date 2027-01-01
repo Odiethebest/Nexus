@@ -1,5 +1,7 @@
 # MIGRATION.md — RabbitMQ → Redpanda (Kafka 协议) 重构看板
 
+> **更正**:本看板里的 "at-least-once"、"零丢失" 和 "DLQ replay 跑通" 是设计目标,当前代码没有完全做到:出错、慢投递时重启、重试途中崩溃都可能丢消息,死信在失败后 24 小时内重放也不会投递。具体见 [README 的 Known Issues](./README.md#known-issues)。下文保留当时的记录,只在相关位置加注。
+
 ## Overview
 
 **目标**:把 Nexus 的消息层从 RabbitMQ 一次性切换到 Redpanda(Kafka 协议兼容),并让整份代码严格对齐简历 4 条 bullet——每条都能通过跑命令 + 看 Prometheus/Grafana 指标现场复现。
@@ -96,7 +98,7 @@
 
 **实际产出 / 与计划的差异**
 - 新增 `internal/kworker/` 包:
-  - `runner.go`:通用 `Runner`,消费一个 (channel, priority) lane。用 franz-go `PollFetches` + 一个 `sem chan struct{}` 做 bounded 并发,每条 record 一个 goroutine。`DisableAutoCommit` + `BlockRebalanceOnPoll` + 手动 `CommitRecords`——**处理成功才 commit,即 at-least-once**。`AllowRebalance()` 在每轮 poll 结束后放开。
+  - `runner.go`:通用 `Runner`,消费一个 (channel, priority) lane。用 franz-go `PollFetches` + 一个 `sem chan struct{}` 做 bounded 并发,每条 record 一个 goroutine。`DisableAutoCommit` + `BlockRebalanceOnPoll` + 手动 `CommitRecords`——**处理成功才 commit,目标是 at-least-once**(没有完全做到,见文首更正)。`AllowRebalance()` 在每轮 poll 结束后放开。
   - `processors.go`:`EmailProcessor` / `InAppProcessor` / `WebhookProcessor` 三个 `Processor` 实现。返回 `Outcome`(Delivered / Skipped / TransientError / PermanentError),让 runner 统一处理 retry vs DLQ。Webhook 的 500/429 → transient;其他 4xx → permanent(不重试)。
   - `republisher.go`:`KafkaRepublisher` 独立 producer client,负责 retry re-produce 和 DLQ produce。`cloneWithRetry` **保留 `x-produced-at` 原值**——retries 不会重置 e2e lag 时钟(这是简历 "lag<1.5s" 口径的正确性关键)。
   - `republisher_test.go`:验证 clone 保留 produced-at、更新 retry count、pool split `[pool, pool/2, pool/4]` 对齐旧 AMQP QoS。
@@ -196,7 +198,7 @@
 - `POST /dlq/replay` handler 保持 body `{queue, max}` 语义,内部把 `queue` 当 DLQ topic 名处理。
 
 **验收**
-- 故意造几条 DLQ 消息 → `POST /dlq/replay {"queue":"nexus.dlq.webhook.normal","max":10}` → 消息重新出现在 `nexus.webhook.normal` → worker 成功处理 → DLQ gauge 下降。
+- 故意造几条 DLQ 消息 → `POST /dlq/replay {"queue":"nexus.dlq.webhook.normal","max":10}` → 消息重新出现在 `nexus.webhook.normal` → worker 成功处理 → DLQ gauge 下降。(更正:失败后 24 小时内重放,worker 会把消息当作重复跳过;DLQ gauge 是累计值,重放后不会下降。)
 - 兼容老前端调用形式 `nexus.webhook.dlq.normal`(如前端在用)。
 
 **关联 bullet**:#3(DLQ 处理)。
@@ -354,7 +356,7 @@
   | Cache by_id 命中率 | 95% | **95.13%** ✓ |
   | DLQ | — | 0(未故意造错) |
 
-- **Rolling-restart / at-least-once 验证**:100/s 打点中途 `docker compose restart worker` → loadgen 打完看 PG:每 channel 都是 **2999/2999/2999** 行,零丢失,rebalance 期间 e2e lag p99 只到 395ms(<1.5s)。写进 RUNBOOK 的 bullet #3。
+- **Rolling-restart / at-least-once 验证**:100/s 打点中途 `docker compose restart worker` → loadgen 打完看 PG:每 channel 都是 **2999/2999/2999** 行,零丢失(更正:这次压测的投递几乎瞬间完成,慢投递时重启仍会丢消息),rebalance 期间 e2e lag p99 只到 395ms(<1.5s)。写进 RUNBOOK 的 bullet #3。
 - 差异:计划里说要"更新 `internal/loadtest/client.go` 加读流量",实际发现那不是本机流量生成器(k6 Cloud orchestrator),所以新起了 `cmd/loadgen`。功能一样,位置不同。原 `internal/loadtest` 不动。
 - 未做 50K/s 实测(**k6 Cloud 目标**,本机不做,严格遵循修正 C)。
 
@@ -420,7 +422,7 @@
 |---|---|---|---|---|
 | 1 | Go + Kafka message-driven pipeline;50K/s 目标(k6 Cloud);p99<50ms;lag<1.5s;partition tuning + consumer group scaling | Step 1–4, 8, 10, 11 | ✅ 可复现 | 本机 stable **150/s**(peak burst 940/s,如实记录)/ Publish p99 **13.3ms** / e2e lag p99 **24.7ms(0.025s)**;12 partitions × 9 lane topics × 9 独立 consumer group;面板 **Nexus — Kafka pipeline → Consumer lag + E2E lag p99 + Three-stage p99**。50K/s 是 k6 Cloud 目标,未在本机跑。 |
 | 2 | Redis cache-aside + PostgreSQL 持久化;负载下 by_id 命中率 95% | Step 6, 10, 11 | ✅ 可复现 | `by_id` **95.13%**(150/s + read-ratio=20,over-window 计数);miss counter / hit counter 分 scope 独立;面板 **Cache hit rate — scope=by_id**(带 0.95 阈值线)。 |
-| 3 | 幂等消费 + retry-with-backoff + DLQ + graceful shutdown = at-least-once | Step 3, 5, 7, 10 | ✅ 可复现 | Rolling restart under 100/s load:三 channel 各 **2999/2999/2999** rows(零丢失);rebalance 期间 e2e lag p99 **395ms**(<1.5s);DLQ replay 通过 `POST /dlq/replay {"queue":"nexus.dlq.<ch>.<pri>","max":N}` 手动跑通(RUNBOOK 有命令)。 |
+| 3 | 幂等消费 + retry-with-backoff + DLQ + graceful shutdown = at-least-once | Step 3, 5, 7, 10 | ✅ 实测可复现;at-least-once 和死信重放没有完全做到(见文首更正) | Rolling restart under 100/s load:三 channel 各 **2999/2999/2999** rows(零丢失);rebalance 期间 e2e lag p99 **395ms**(<1.5s);DLQ replay 通过 `POST /dlq/replay {"queue":"nexus.dlq.<ch>.<pri>","max":N}` 手动跑通(RUNBOOK 有命令)。 |
 | 4 | 端到端三阶段延迟追踪(ingest / processing / delivery)+ Railway 零停机滚动 | Step 2, 3, 4, 9, 11 | ✅ 可复现 | Prom 三 histogram:`nexus_stage_{ingest,processing,delivery}_duration_seconds` + `nexus_event_e2e_lag_seconds`;面板 **Three-stage latency p99 (ms)**(带 50ms 阈值线)。Railway 零停机通过 `docker compose restart worker` 代理演示(consumer group rebalance handoff);Railway 端配置文档在 `railway.worker.toml` 顶部注释块 + README Deployment 章节。 |
 
 > 状态图例:⏳ 未开始 / 🚧 进行中 / ✅ 可复现
