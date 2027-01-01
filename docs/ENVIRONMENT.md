@@ -76,7 +76,9 @@ via `internal/envutil`. Values already present in the process environment are
   reports `delivered` without contacting an SMTP server, which is the intended
   local-dev behaviour.
 - `SMTP_PORT` (`587` STARTTLS, `465` implicit TLS), `SMTP_USER`, `SMTP_PASS`
-- `EMAIL_FROM` — default `Nexus <no-reply@example.com>`
+- `EMAIL_FROM` — default `Nexus <no-reply@example.com>`. Set it to a bare
+  address such as `no-reply@example.com`: the whole value is sent as the SMTP
+  envelope sender, and mail servers can reject the display-name form.
 
 ## 7. Frontend (`web/.env.local`)
 

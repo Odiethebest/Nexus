@@ -24,7 +24,8 @@ production-oriented backend engineering patterns:
 - HTTP API on `:8080`, gRPC `Publish` on `:50051`
 - WebSocket endpoint (`GET /ws`) for live event subscribers
 - Cache-aside read path in front of the notifications store
-- DLQ replay endpoint (`POST /dlq/replay`)
+- DLQ replay endpoint (`POST /dlq/replay`), which re-publishes to the primary
+  topic; see [Known gaps](#known-gaps)
 - Consumer-lag sampler (`internal/kbroker.LagReader`, 3s cadence via `kadm`)
 - Load-test control endpoints (`/ops/loadtest/*`)
 - Operational endpoints: `/api/metrics/summary`, `/metrics`, `/health`
@@ -80,8 +81,8 @@ older clients calling `POST /dlq/replay` keep working.
    - takes a Redis `SETNX` claim on `msg:<channel>:<id>` (TTL 24h)
    - dispatches via the channel `Processor`, which returns an `Outcome`
    - persists to PostgreSQL
-   - commits the offset — **only after persistence**, which is what makes the
-     pipeline at-least-once
+   - commits the offset after the outcome is handled. The goal is at-least-once
+     delivery; [Known gaps](#known-gaps) lists where it is not met
 4. The in-app processor broadcasts the raw event JSON to the WebSocket hub;
    the frontend reads it directly.
 
@@ -95,7 +96,7 @@ older clients calling `POST /dlq/replay` keep working.
 | `TransientError`, budget exhausted | produce to the DLQ topic, persist `dlq`, commit |
 | `PermanentError` | straight to the DLQ topic, persist `dlq`, commit |
 | Malformed JSON body | straight to the DLQ topic, commit (no row — the event never parsed) |
-| Duplicate (claim held **and** row present in PostgreSQL) | commit, no new row |
+| Duplicate (claim held **and** a row present in PostgreSQL, whatever its status) | commit, no new row |
 | Claim held but **no** row in PostgreSQL | reprocess — the previous holder died mid-flight |
 
 `MaxRetries` is 3, so a record sees at most four delivery attempts.
@@ -111,9 +112,9 @@ the `SETNX` and the row write (SIGKILL, OOM, eviction) leaves a claim with
 no row, and skipping on that basis would drop the message for the full 24h
 TTL. The duplicate path therefore confirms against PostgreSQL — a
 primary-key lookup, and only on that path. Two workers racing the same
-record can both conclude "not done" and both deliver; that is the correct
-trade for an at-least-once pipeline, and the `(message_id, channel)` upsert
-keeps history single-rowed regardless.
+record can both conclude "not done" and both deliver; that is the right trade
+when the goal is at-least-once, and the `(message_id, channel)` upsert keeps
+history single-rowed regardless.
 
 ### Rebalance and shutdown
 
@@ -129,6 +130,21 @@ not bulk-commit. franz-go refreshes its "uncommitted" set on every
 uncommitted on purpose (a Redis error, a failed retry re-produce) and
 silently drop them. Every record that completed already committed its own
 offset.
+
+### Known gaps
+
+The rules above aim at at-least-once delivery. They do not cover these cases
+(details in the README [Known Issues](../README.md#known-issues)):
+
+- A record left uncommitted after a Redis or PostgreSQL error, or after a
+  failed retry re-produce, is not fetched again while the consumer keeps
+  running, and the next commit in the same partition moves the offset past it.
+- Records in a partition commit in the order they finish, so a restart can
+  lose a slow delivery that a later record has already committed past.
+- The duplicate check accepts any row, including a `failed` one, so a crash
+  during a retry attempt loses the message.
+- A replayed dead letter is skipped as a duplicate until its 24h Redis claim
+  expires.
 
 Webhook verdicts: 5xx and 429 are transient; other 4xx are permanent (the
 upstream is not going to start accepting it); a malformed URL is permanent.

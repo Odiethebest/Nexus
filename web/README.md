@@ -112,7 +112,7 @@ On submit, the form validates JSON client-side, calls `POST /events` with `{ typ
 
 ### DLQ (`/dlq`)
 
-Dead-letter queue management. Displays the total DLQ count from the metrics summary and a per-queue depth breakdown table (9 queues: 3 channels × 3 priorities). A "Replay All" action (with `AlertDialog` confirmation) calls `POST /dlq/replay` and shows result via toast.
+Dead-letter queue management. Displays the total DLQ count from the metrics summary and a per-queue depth breakdown table (9 queues: 3 channels × 3 priorities). A "Replay All" action (with `AlertDialog` confirmation) calls `POST /dlq/replay` and shows result via toast. The call re-publishes the messages to the primary topics, but within 24 hours of the failure the worker skips them as duplicates (see [Known Issues](../README.md#known-issues)).
 
 ---
 
