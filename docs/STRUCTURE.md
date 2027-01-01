@@ -32,6 +32,8 @@ cmd/
 ```text
 internal/
 ├── envutil/              # .env discovery and loading
+├── faultlab/             # message-loss tests: outages, kills, replay
+│                         #   (build tag: faultlab)
 ├── grpcserver/           # gRPC EventService (hand-written JSON codec)
 ├── hub/                  # WebSocket hub + origin-checked upgrader
 ├── idempotency/          # Redis SETNX claims, scoped per channel

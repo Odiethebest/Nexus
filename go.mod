@@ -16,6 +16,7 @@ require (
 	github.com/testcontainers/testcontainers-go/modules/redpanda v0.43.0
 	github.com/twmb/franz-go v1.21.5
 	github.com/twmb/franz-go/pkg/kadm v1.18.0
+	github.com/twmb/franz-go/pkg/kfake v0.0.0-20260701042145-1ba5fd24f949
 	google.golang.org/grpc v1.67.0
 )
 
