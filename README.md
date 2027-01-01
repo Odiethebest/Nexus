@@ -252,7 +252,7 @@ At-least-once delivery and dead-letter replay are design goals. The current code
 ## Documentation
 
 - **[MIGRATION.md](./MIGRATION.md)** — RabbitMQ → Redpanda refactor board (this repo's transition history + design deltas)
-- **[RUNBOOK.md](./RUNBOOK.md)** — résumé-bullet ↔ code ↔ metric mapping with reproduction commands
+- **[RUNBOOK.md](./RUNBOOK.md)** — performance target ↔ code ↔ metric mapping with reproduction commands
 - [Documentation Index](./docs/README.md)
 - [Architecture](./docs/ARCHITECTURE.md)
 - [Local Development Runbook](./docs/RUN_LOCAL.md)

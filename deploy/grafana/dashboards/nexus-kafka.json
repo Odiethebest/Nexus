@@ -39,7 +39,7 @@
     {
       "type": "timeseries",
       "title": "End-to-end lag p99 (seconds)",
-      "description": "now - x-produced-at, p99. Target < 1.5s (resume bullet).",
+      "description": "now - x-produced-at, p99. Target < 1.5s.",
       "id": 2,
       "gridPos": {
         "x": 12,
@@ -107,7 +107,7 @@
     {
       "type": "timeseries",
       "title": "Cache hit rate \u2014 scope=by_id",
-      "description": "Resume-bullet metric: 95% target.",
+      "description": "Performance target: 95%.",
       "id": 4,
       "gridPos": {
         "x": 12,
@@ -159,7 +159,7 @@
     {
       "type": "timeseries",
       "title": "Three-stage latency p99 (ms)",
-      "description": "ingest / processing / delivery \u2014 the trace bullet.",
+      "description": "ingest / processing / delivery \u2014 the tracing target.",
       "id": 5,
       "gridPos": {
         "x": 0,

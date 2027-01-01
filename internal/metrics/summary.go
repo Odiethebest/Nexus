@@ -47,7 +47,7 @@ type SummarySnapshot struct {
 
 	// E2ELagP99Seconds is the p99 of (now - x-produced-at) observed by the
 	// worker when picking up records. This is the "consumer lag in seconds"
-	// figure the resume points at ("lag < 1.5s"). Sourced from
+	// figure the target refers to ("lag < 1.5s"). Sourced from
 	// nexus_event_e2e_lag_seconds; empty when no events have been
 	// processed yet.
 	E2ELagP99Seconds    float64        `json:"e2e_lag_p99_seconds"`

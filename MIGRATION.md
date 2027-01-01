@@ -4,7 +4,7 @@
 
 ## Overview
 
-**目标**:把 Nexus 的消息层从 RabbitMQ 一次性切换到 Redpanda(Kafka 协议兼容),并让整份代码严格对齐简历 4 条 bullet——每条都能通过跑命令 + 看 Prometheus/Grafana 指标现场复现。
+**目标**:把 Nexus 的消息层从 RabbitMQ 一次性切换到 Redpanda(Kafka 协议兼容),并让整份代码达到 4 个目标指标——每个都能通过跑命令 + 看 Prometheus/Grafana 指标现场复现。
 
 ### 已拍板的三个决定
 
@@ -14,8 +14,8 @@
 
 ### 相对原 11 步计划的四条修正
 
-- **A. Cache-aside 读路径**:新增 `GET /notifications/{message_id}`(Redis key `cache:notif:{id}`,TTL 60s)作为主缓存路径。列表接口可选加短 TTL 缓存,但**不作为命中率主要来源**。loadtest 的读流量主要打单条接口。指标 `nexus_cache_hits_total{scope}` / `nexus_cache_misses_total{scope}`,scope ∈ {`by_id`, `list`},面试口径只讲 `by_id`。
-- **B. Consumer lag 双指标**:同时暴露 offset lag(gauge)和事件年龄 histogram(秒)。前者用于 Kafka 视角的 backlog,后者对应简历 "lag < 1.5s"。
+- **A. Cache-aside 读路径**:新增 `GET /notifications/{message_id}`(Redis key `cache:notif:{id}`,TTL 60s)作为主缓存路径。列表接口可选加短 TTL 缓存,但**不作为命中率主要来源**。loadtest 的读流量主要打单条接口。指标 `nexus_cache_hits_total{scope}` / `nexus_cache_misses_total{scope}`,scope ∈ {`by_id`, `list`},目标口径只看 `by_id`。
+- **B. Consumer lag 双指标**:同时暴露 offset lag(gauge)和事件年龄 histogram(秒)。前者用于 Kafka 视角的 backlog,后者对应目标指标 "lag < 1.5s"。
   - `nexus_consumer_lag_records{channel,priority}` — gauge
   - `nexus_event_e2e_lag_seconds` — histogram(`now − x-produced-at`)
 - **C. 50K/s 不硬凑**:本机 demo 模式打到实际能达到的上限(预计 10–20K/s),k6 Cloud real 模式目标 50K/s。RUNBOOK 里如实记录本机实测值,并明确 50K 是 k6 Cloud 目标,任何文档都不把本机测不到的数写成"已达成"。
@@ -26,7 +26,7 @@
 - 严格按下面 11 步顺序,每步一个 commit,commit message 写清"做了什么 + 为什么"。
 - 每完成一步,把对应 `- [ ]` 改成 `- [x]`,并在该步下补一行「实际产出 / 与计划的差异」,该修改和当步代码同一个 commit。
 - 中途需要调整计划,先改 MIGRATION.md 说明原因,再动代码。
-- 全部完成后,末尾「bullet → 状态」表要全部标成可复现,填上 RUNBOOK 的真实实测数字。
+- 全部完成后,末尾「目标指标 → 状态」表要全部标成可复现,填上 RUNBOOK 的真实实测数字。
 - 保留这些接口契约不变(前端 / gRPC 零改动):`Publisher.Publish(ctx, type, priority, payload)`、`Event` JSON 结构、`Replayer.Replay(ctx, target, max)`、`idempotency.Client.Check`、`store.Store`。
 - 保留高/中/低优先级 lane 独立性(高优不被低优阻塞)、Redis SETNX 幂等、`(message_id, channel)` PG upsert、retry-with-backoff、DLQ、SIGTERM graceful shutdown。
 - Producer:`acks=all` + 幂等 producer + 异步批量 Produce(**不要**每条 wait confirm)。record key = `message_id`。Headers:`x-msg-id` / `x-event-type` / `x-priority` / `x-produced-at`(纳秒)/ `x-retry-count`。
@@ -58,7 +58,7 @@
 - 有单元测试证明 `TopicName` / `DLQTopic` 拼接正确。
 - 不改动任何现有 AMQP 代码路径(生产者/消费者仍走 RabbitMQ)。
 
-**关联 bullet**:#1(为后续 Kafka pipeline 打底)。
+**关联目标**:#1(为后续 Kafka pipeline 打底)。
 
 ---
 
@@ -88,7 +88,7 @@
 - 本地起 Redpanda(docker run 一发即可)后,把 `USE_KAFKA=true` 打开,`POST /events` 能成功返回 msg_id,能用 `rpk topic consume nexus.email.high` 看到消息(key=msg_id,headers 齐全)。
 - `nexus_stage_ingest_duration_seconds_count` 有数据。
 
-**关联 bullet**:#1、#4。
+**关联目标**:#1、#4。
 
 ---
 
@@ -100,12 +100,12 @@
 - 新增 `internal/kworker/` 包:
   - `runner.go`:通用 `Runner`,消费一个 (channel, priority) lane。用 franz-go `PollFetches` + 一个 `sem chan struct{}` 做 bounded 并发,每条 record 一个 goroutine。`DisableAutoCommit` + `BlockRebalanceOnPoll` + 手动 `CommitRecords`——**处理成功才 commit,目标是 at-least-once**(没有完全做到,见文首更正)。`AllowRebalance()` 在每轮 poll 结束后放开。
   - `processors.go`:`EmailProcessor` / `InAppProcessor` / `WebhookProcessor` 三个 `Processor` 实现。返回 `Outcome`(Delivered / Skipped / TransientError / PermanentError),让 runner 统一处理 retry vs DLQ。Webhook 的 500/429 → transient;其他 4xx → permanent(不重试)。
-  - `republisher.go`:`KafkaRepublisher` 独立 producer client,负责 retry re-produce 和 DLQ produce。`cloneWithRetry` **保留 `x-produced-at` 原值**——retries 不会重置 e2e lag 时钟(这是简历 "lag<1.5s" 口径的正确性关键)。
+  - `republisher.go`:`KafkaRepublisher` 独立 producer client,负责 retry re-produce 和 DLQ produce。`cloneWithRetry` **保留 `x-produced-at` 原值**——retries 不会重置 e2e lag 时钟(这是 "lag<1.5s" 目标口径的正确性关键)。
   - `republisher_test.go`:验证 clone 保留 produced-at、更新 retry count、pool split `[pool, pool/2, pool/4]` 对齐旧 AMQP QoS。
 - `internal/metrics/metrics.go` 新增 5 个指标:
   - `nexus_stage_processing_duration_seconds{channel}` — 三阶段中的 processing;
   - `nexus_stage_delivery_duration_seconds{channel}` — 三阶段中的 delivery;
-  - `nexus_event_e2e_lag_seconds{channel}` — histogram,由 runner 用 `now - x-produced-at` 更新;简历 "lag<1.5s" 就看这个。
+  - `nexus_event_e2e_lag_seconds{channel}` — histogram,由 runner 用 `now - x-produced-at` 更新;目标指标 "lag<1.5s" 就看这个。
   - `nexus_consumer_lag_records{channel,priority}` + `nexus_dlq_messages_total{channel,priority}` — 空 gauge,由 Step 4 填数据。
 - `cmd/worker/main.go`:`USE_KAFKA=true` 时,起 9 个 lane runner(3 channels × 3 priorities),每个独立 consumer group id(`nexus.<channel>.<priority>`);跟原计划的"独立 group"选择一致。SIGTERM → `signal.NotifyContext` → 各 runner `Run` 退出前 `Wait` in-flight + `CommitUncommittedOffsets` → republisher `Flush + Close` → 主 goroutine 退出。等价 graceful shutdown。
 - Retry 次数从原来 AMQP `x-death` 计数器改成消息 header `x-retry-count`;`MaxRetries=3`,指数退避 2s/4s/8s(与旧 webhook worker 一致)。
@@ -131,7 +131,7 @@
 - SIGTERM 时 lag 曲线不会突然跳高(offset 有正常提交)。
 - 故意让 webhook 目标返回 500,能看到 3 次重试后进 DLQ topic。
 
-**关联 bullet**:#1、#3、#4。
+**关联目标**:#1、#3、#4。
 
 ---
 
@@ -150,7 +150,7 @@
   - `PublishRatePerSec` 改用 `nexus_events_published_total`(修复原来"publish 用 processed 数硬凑"的名义混淆);新增 `ProcessedRatePerSec` 字段独立呈现。
   - `QueueDepth` 从 `nexus_consumer_lag_records` gauge 读取(替换硬编码 0);缺失 lane 会 backfill 0 保持字段稳定。
   - `DLQCount` 从 `nexus_dlq_messages_total` 汇总(替换硬编码 0)。
-  - 新增 `E2ELagP99Seconds`:从 `nexus_event_e2e_lag_seconds` histogram 取 p99。**这是简历 "lag < 1.5s" 直接对应的字段**。
+  - 新增 `E2ELagP99Seconds`:从 `nexus_event_e2e_lag_seconds` histogram 取 p99。**这是目标指标 "lag < 1.5s" 直接对应的字段**。
 - `internal/metrics/summary_test.go`:测 mergeMetricFamilies 冲突时 local 胜出 + histP99Sec 插值。
 - `go build ./... && go test ./...` 全绿。
 
@@ -170,7 +170,7 @@
 - Prometheus 里能看到 `nexus_consumer_lag_records` 与 `nexus_event_e2e_lag_seconds_bucket`。
 - 压测时能看到 lag 上升 / 处理完后回落。
 
-**关联 bullet**:#1(lag<1.5s)、#4(三阶段追踪)。
+**关联目标**:#1(lag<1.5s)、#4(三阶段追踪)。
 
 ---
 
@@ -201,7 +201,7 @@
 - 故意造几条 DLQ 消息 → `POST /dlq/replay {"queue":"nexus.dlq.webhook.normal","max":10}` → 消息重新出现在 `nexus.webhook.normal` → worker 成功处理 → DLQ gauge 下降。(更正:失败后 24 小时内重放,worker 会把消息当作重复跳过;DLQ gauge 是累计值,重放后不会下降。)
 - 兼容老前端调用形式 `nexus.webhook.dlq.normal`(如前端在用)。
 
-**关联 bullet**:#3(DLQ 处理)。
+**关联目标**:#3(DLQ 处理)。
 
 ---
 
@@ -236,7 +236,7 @@
 - 手动打 100 次同一 id → 至少 99 次命中(Prometheus `rate(nexus_cache_hits_total{scope="by_id"}[1m]) / (rate(hits) + rate(misses))` ≥ 0.95)。
 - Loadtest 中 `by_id` 命中率能稳定在 ≥ 95%(RUNBOOK 记录实测)。
 
-**关联 bullet**:#2。
+**关联目标**:#2。
 
 ---
 
@@ -268,7 +268,7 @@
 - `go build ./... && go test ./...` 全绿。
 - 集成测试跑通(Redpanda testcontainer 起来)。
 
-**关联 bullet**:#1(全链路只走 Kafka)、#3。
+**关联目标**:#1(全链路只走 Kafka)、#3。
 
 ---
 
@@ -283,9 +283,9 @@
   - `producer` / `worker` 环境切成 `KAFKA_BROKERS=redpanda:9092`,加 `KAFKA_TOPIC_PARTITIONS=12` / `KAFKA_REPLICATION_FACTOR=1`;`producer` 加 `METRICS_INTERNAL_URL=http://worker:9091/metrics` 让 summary handler 跨服务拿 worker 指标。
   - Grafana 挂 dashboards provider(`deploy/grafana/dashboards.yml`)+ `dashboards/` 目录,允许多张 dashboard。
 - `deploy/prometheus.yml` 加一个 `redpanda` scrape job(`redpanda:9644/public_metrics`,broker 侧 partition / ISR 指标)。
-- 新增 `deploy/grafana/dashboards/nexus-kafka.json` — 一张对齐简历 4 条 bullet 的 dashboard:
+- 新增 `deploy/grafana/dashboards/nexus-kafka.json` — 一张对齐 4 个目标指标的 dashboard:
   - Consumer lag by lane(records gauge)
-  - **End-to-end lag p99 seconds**(带 1.5s 阈值线,直接对应简历口径)
+  - **End-to-end lag p99 seconds**(带 1.5s 阈值线,直接对应目标口径)
   - DLQ backlog by lane
   - **Cache hit rate scope=by_id**(带 0.95 阈值线)
   - Three-stage p99(ingest/processing/delivery,带 50ms 阈值线)
@@ -307,7 +307,7 @@
 - `rpk cluster info -X brokers=localhost:19092` 能连上。
 - Grafana 3000 面板能开,面板上四张图有数。
 
-**关联 bullet**:#1、#2、#3、#4(整体可运行)。
+**关联目标**:#1、#2、#3、#4(整体可运行)。
 
 ---
 
@@ -331,7 +331,7 @@
 - 本地能用 `KAFKA_BROKERS=<cloud-host>:9092 KAFKA_SASL_*=... KAFKA_TLS=true go run ./cmd/producer` 连上 Redpanda Cloud dev cluster 发一条消息。
 - Railway config 语法正确(`railway up --detach` 能提交,不实际部署也可)。
 
-**关联 bullet**:#4(Railway 零停机)。
+**关联目标**:#4(Railway 零停机)。
 
 ---
 
@@ -346,7 +346,7 @@
   - 结尾从 `/metrics` 和 `/api/metrics/summary` 抓真实值汇总输出 JSON:achieved RPS / publish p50 p95 p99 / GET p99 / cache hit rate(over the load window)/ e2e lag p99 / DLQ count
 - **修复了一个 pre-existing correctness bug**(在 loadgen 端到端验证时发现):`idempotency.Client.Check` 用 key `msg:<id>` 不带 scope,fan-out 事件的第一个 channel 消费掉 msg_id 后,其他两个 channel 会被误判为 duplicate 跳过。加了 `CheckScoped(ctx, scope, id)`(key `msg:<scope>:<id>`),`kworker.Runner.handle` 改用 `CheckScoped(ctx, channelLabel, msgID)`。验证:一次 publish 现在 PG 里稳定看到 3 行(email/inapp/webhook)。老 AMQP 代码也有这个 bug,只是原来的 integration test 大概率是靠 timing 幸运通过。
 - Dockerfile `golang:1.22-alpine` 升到 `golang:1.25-alpine`(franz-go 需要)。
-- **本地实测**(45s、150/s publish、read-ratio=20)—— 所有简历口径同时达成:
+- **本地实测**(45s、150/s publish、read-ratio=20)—— 所有目标指标同时达成:
 
   | 指标 | 目标 | 实测 |
   |---|---|---|
@@ -356,7 +356,7 @@
   | Cache by_id 命中率 | 95% | **95.13%** ✓ |
   | DLQ | — | 0(未故意造错) |
 
-- **Rolling-restart / at-least-once 验证**:100/s 打点中途 `docker compose restart worker` → loadgen 打完看 PG:每 channel 都是 **2999/2999/2999** 行,零丢失(更正:这次压测的投递几乎瞬间完成,慢投递时重启仍会丢消息),rebalance 期间 e2e lag p99 只到 395ms(<1.5s)。写进 RUNBOOK 的 bullet #3。
+- **Rolling-restart / at-least-once 验证**:100/s 打点中途 `docker compose restart worker` → loadgen 打完看 PG:每 channel 都是 **2999/2999/2999** 行,零丢失(更正:这次压测的投递几乎瞬间完成,慢投递时重启仍会丢消息),rebalance 期间 e2e lag p99 只到 395ms(<1.5s)。写进 RUNBOOK 的目标 #3。
 - 差异:计划里说要"更新 `internal/loadtest/client.go` 加读流量",实际发现那不是本机流量生成器(k6 Cloud orchestrator),所以新起了 `cmd/loadgen`。功能一样,位置不同。原 `internal/loadtest` 不动。
 - 未做 50K/s 实测(**k6 Cloud 目标**,本机不做,严格遵循修正 C)。
 
@@ -372,7 +372,7 @@
 - 本地跑一遍 demo(约 55s),得到实际 RPS / P99 / lag / 命中率数值,填入 RUNBOOK 表格。
 - Grafana 面板能看到压测过程中的曲线。
 
-**关联 bullet**:#1、#2。
+**关联目标**:#1、#2。
 
 ---
 
@@ -388,14 +388,14 @@
   - API 表加 `GET /notifications/{message_id}`;Getting Started 从 `rabbitmq redis postgres` 换成 `redpanda redis postgres`,加 `rpk topic list` 之类的排错命令。
   - Deployment 加 Redpanda Cloud env 表 + 零停机滚动更新说明。
   - Documentation 索引置顶挂 MIGRATION.md 和 RUNBOOK.md。
-- 新增 `RUNBOOK.md`:主体是 4 张对照表,一条 bullet 一张,每一行 `Claim → Code location → How to verify → Measured on local`。**实测数字全部填入**(150/s、p99 13.3ms、e2e lag p99 24.7ms、cache 95.13%、rolling restart 2999/2999/2999 + lag 395ms)。末尾附一份"快速故障演练"表和"Grafana 面板 ↔ bullet"表。
+- 新增 `RUNBOOK.md`:主体是 4 张对照表,一个目标一张,每一行 `Claim → Code location → How to verify → Measured on local`。**实测数字全部填入**(150/s、p99 13.3ms、e2e lag p99 24.7ms、cache 95.13%、rolling restart 2999/2999/2999 + lag 395ms)。末尾附一份"快速故障演练"表和"Grafana 面板 ↔ 目标指标"表。
 - `CLAUDE.md`:
   - Tech stack 表 AMQP → Redpanda + Kafka client (franz-go)。
   - §2.2 Message Flow 换成 Kafka 版流程图(fan-out publisher / headers / lane runners / retry + DLQ)。
   - §2.3 Key Design Decisions 大改:每一条都对应新架构决策(per-lane group、franz-go async、header retry counter、preserved produced_at、scoped idempotency、cache-aside、three-stage tracing)。
   - §2.4 API 表加 `GET /notifications/{id}`;§2.5 Summary schema 加 `processed_rate_per_sec` / `e2e_lag_p99_seconds` 字段。
   - §5 env 表整段换成 Kafka 变量;§7 deployment 说明 Redpanda Cloud + 零停机滚动。
-- MIGRATION.md 结尾状态表 4 条 bullet 都填了实测数字 + Grafana 面板名。
+- MIGRATION.md 结尾状态表 4 个目标指标都填了实测数字 + Grafana 面板名。
 
 **改动**
 - `README.md`:
@@ -404,21 +404,21 @@
   - 本地跑法(docker compose、`rpk topic list`、灌数据、观察 lag);
   - Railway + Redpanda Cloud 部署说明;
   - 明确 Redpanda 是 Kafka 协议兼容,选它的原因(单二进制、KRaft、启动快)。
-- 新增 `RUNBOOK.md`:每条简历 bullet 一行,列出「代码位置 → 复现命令 → 要看的 Prometheus 指标 / Grafana 面板」。表格里填 Step 10 跑出的**真实数字**,不留占位符。
+- 新增 `RUNBOOK.md`:每个目标指标一行,列出「代码位置 → 复现命令 → 要看的 Prometheus 指标 / Grafana 面板」。表格里填 Step 10 跑出的**真实数字**,不留占位符。
 - `CLAUDE.md` §2 / §3 / §5 / §7 同步:AMQP → Kafka;新增 `/notifications/{id}` 接口;env 表更新;deployment 表更新。
 
 **验收**
 - README 里的 mermaid 图渲染正确;命令能复制粘贴跑。
-- RUNBOOK 里每条 bullet 的复现命令我亲手跑过一遍;数字对得上。
+- RUNBOOK 里每个目标指标的复现命令我亲手跑过一遍;数字对得上。
 - CLAUDE.md 无 AMQP 残留。
 
-**关联 bullet**:#1、#2、#3、#4(可复现)。
+**关联目标**:#1、#2、#3、#4(可复现)。
 
 ---
 
-## 简历 Bullet → 状态
+## 目标指标 → 状态
 
-| # | Bullet | 关联步骤 | 状态 | 实测数字 / 面板 |
+| # | 目标指标 | 关联步骤 | 状态 | 实测数字 / 面板 |
 |---|---|---|---|---|
 | 1 | Go + Kafka message-driven pipeline;50K/s 目标(k6 Cloud);p99<50ms;lag<1.5s;partition tuning + consumer group scaling | Step 1–4, 8, 10, 11 | ✅ 可复现 | 本机 stable **150/s**(peak burst 940/s,如实记录)/ Publish p99 **13.3ms** / e2e lag p99 **24.7ms(0.025s)**;12 partitions × 9 lane topics × 9 独立 consumer group;面板 **Nexus — Kafka pipeline → Consumer lag + E2E lag p99 + Three-stage p99**。50K/s 是 k6 Cloud 目标,未在本机跑。 |
 | 2 | Redis cache-aside + PostgreSQL 持久化;负载下 by_id 命中率 95% | Step 6, 10, 11 | ✅ 可复现 | `by_id` **95.13%**(150/s + read-ratio=20,over-window 计数);miss counter / hit counter 分 scope 独立;面板 **Cache hit rate — scope=by_id**(带 0.95 阈值线)。 |

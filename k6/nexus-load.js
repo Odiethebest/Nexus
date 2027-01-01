@@ -13,8 +13,8 @@
 // Run on Grafana Cloud k6 (see k6/README.md for the one-time setup):
 //   k6 cloud run -e BASE_URL=https://<producer-host> -e TARGET_RPS=2000 k6/nexus-load.js
 //
-// The thresholds below are the résumé claims written as assertions, so a run
-// that does not meet them exits non-zero instead of quietly reporting a
+// The thresholds below are the performance targets written as assertions, so
+// a run that does not meet them exits non-zero instead of quietly reporting a
 // number nobody checks.
 
 import http from 'k6/http'
