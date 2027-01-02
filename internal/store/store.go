@@ -117,24 +117,28 @@ func (s *Store) SaveNotification(ctx context.Context, n Notification) error {
 	return nil
 }
 
-// HasNotification reports whether a delivery row already exists for this
-// (message_id, channel) pair — a primary-key lookup.
+// IsSettled reports whether nothing is left to deliver for this (message_id,
+// channel) pair: it was delivered, or skipped because there was nowhere to
+// send it. A "failed" or "dlq" row does not count. Those messages still have a
+// retry or a replay coming, and calling that one a duplicate would lose them.
 //
 // This is the durable answer to "was this message already handled?". The
 // Redis idempotency entry cannot answer it on its own: that claim is taken
 // *before* the work, so its presence only proves some worker started, not
 // that it finished.
-func (s *Store) HasNotification(ctx context.Context, messageID, channel string) (bool, error) {
-	var exists bool
+func (s *Store) IsSettled(ctx context.Context, messageID, channel string) (bool, error) {
+	var settled bool
 	err := s.db.QueryRowContext(ctx, `
 		SELECT EXISTS (
-			SELECT 1 FROM notifications WHERE message_id = $1 AND channel = $2
+			SELECT 1 FROM notifications
+			WHERE message_id = $1 AND channel = $2
+			  AND status IN ('delivered', 'skipped')
 		)
-	`, messageID, channel).Scan(&exists)
+	`, messageID, channel).Scan(&settled)
 	if err != nil {
-		return false, fmt.Errorf("store: has notification: %w", err)
+		return false, fmt.Errorf("store: is settled: %w", err)
 	}
-	return exists, nil
+	return settled, nil
 }
 
 // ListNotifications returns the most recent notifications up to limit.

@@ -61,10 +61,10 @@ type Republisher interface {
 // unit-tested without a live PostgreSQL.
 type NotificationStore interface {
 	SaveNotification(ctx context.Context, n store.Notification) error
-	// HasNotification reports whether this (message_id, channel) was already
-	// written. It is the durable record of completion, used to second-guess
+	// IsSettled reports whether this (message_id, channel) needs no further
+	// delivery. It is the durable record of completion, used to second-guess
 	// the idempotency claim — see Runner.handle.
-	HasNotification(ctx context.Context, messageID, channel string) (bool, error)
+	IsSettled(ctx context.Context, messageID, channel string) (bool, error)
 }
 
 // recordCommitter is the offset-commit half of *kgo.Client, split out for
@@ -359,32 +359,32 @@ func (r *Runner) handle(ctx context.Context, rec *kgo.Record) (finished bool) {
 	}
 	if !claimed {
 		// The claim is held — but a claim is taken *before* the work, so it
-		// only proves some worker started, not that it finished. If the
-		// previous holder died between the SETNX and the PostgreSQL write
-		// (SIGKILL, OOM, pod eviction), no row exists and skipping here
-		// would drop the message silently until the 24h TTL expires.
+		// only proves some worker started, not that it finished. The previous
+		// holder may have died on the way (SIGKILL, OOM, pod eviction), on
+		// the first attempt or on a retry. Or it did finish, by dead-lettering
+		// the message, and this is the replay. Skipping any of these would
+		// drop the message silently until the 24h TTL expires.
 		//
 		// PostgreSQL is the only durable record of completion, so ask it.
 		// This costs one primary-key lookup, and only on the duplicate path.
 		// An unverified skip is how messages disappear, so wait for an answer.
-		var persisted bool
+		var settled bool
 		if !insist("duplicate check", func() (err error) {
-			persisted, err = r.Store.HasNotification(ctx, msgID, channelLabel)
+			settled, err = r.Store.IsSettled(ctx, msgID, channelLabel)
 			return err
 		}) {
 			return false
 		}
-		if persisted {
+		if settled {
 			metrics.MessagesProcessed.WithLabelValues(channelLabel, "duplicate").Inc()
 			return true
 		}
-		// Claim without a row: the earlier attempt died mid-flight. Redo it.
-		// Two workers racing the same record can both land here and both
-		// deliver, which is the correct trade for an at-least-once pipeline —
-		// a duplicate notification beats a lost one, and the PG upsert keeps
-		// history single-rowed either way.
+		// Claimed, but not delivered yet. Two workers racing the same record
+		// can both land here and both deliver, which is the correct trade for
+		// an at-least-once pipeline — a duplicate notification beats a lost
+		// one, and the PG upsert keeps history single-rowed either way.
 		metrics.MessagesProcessed.WithLabelValues(channelLabel, "orphaned_claim").Inc()
-		r.Log.Warn("idempotency claim held but nothing persisted; reprocessing",
+		r.Log.Warn("idempotency claim held but message not delivered yet; processing",
 			"msg_id", msgID)
 	}
 
@@ -433,11 +433,8 @@ func (r *Runner) handle(ctx context.Context, rec *kgo.Record) (finished bool) {
 		r.recordOutcome(ctx, event, rec.Value, "failed")
 
 		// Release the idempotency claim before re-producing. The claim
-		// covers one attempt; the retry carries the same message_id into
-		// the same lane, so holding the claim would make it fail the dedup
-		// check and be dropped as a duplicate instead of redelivered. This
-		// also covers a shutdown during the backoff below: the next worker
-		// gets the record again and has to let it through.
+		// covers one attempt, and the retry carries the same message_id into
+		// the same lane as a new one.
 		r.releaseClaim(ctx, channelLabel, msgID)
 
 		// Exponential backoff: 2s, 4s, 8s. Backoff happens in-process so
@@ -464,16 +461,14 @@ func (r *Runner) sendToDLQ(ctx context.Context, rec *kgo.Record) error {
 }
 
 // releaseClaim drops the per-attempt idempotency entry. It runs on a
-// detached context: the claim has to be released even when ctx is already
-// cancelled by shutdown, otherwise the record is refetched after restart
-// and skipped as a duplicate.
+// detached context, so that a shutdown releases the claim as well. Nothing
+// depends on it: a claim left behind only sends the next attempt past
+// PostgreSQL first, which then lets it through.
 func (r *Runner) releaseClaim(ctx context.Context, scope, msgID string) {
 	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	if err := r.Idempotency.Release(relCtx, scope, msgID); err != nil {
-		// A stuck claim means the retry gets swallowed as a duplicate, so
-		// this is error-level even though there is nothing to recover here.
-		r.Log.Error("release idempotency claim", "msg_id", msgID, "err", err)
+		r.Log.Warn("release idempotency claim", "msg_id", msgID, "err", err)
 	}
 }
 

@@ -70,7 +70,7 @@ func (f *fakeRepublisher) DLQ(_ context.Context, rec *kgo.Record, dlqTopic strin
 
 type fakeStore struct {
 	saved   []store.Notification
-	hasErr  error // when set, HasNotification fails
+	hasErr  error // when set, IsSettled fails
 	hasCall int
 }
 
@@ -79,19 +79,21 @@ func (f *fakeStore) SaveNotification(_ context.Context, n store.Notification) er
 	return nil
 }
 
-// HasNotification answers from what SaveNotification has recorded, so the
-// fake behaves like the real primary-key lookup.
-func (f *fakeStore) HasNotification(_ context.Context, messageID, channel string) (bool, error) {
+// IsSettled answers from what SaveNotification has recorded, so the fake
+// behaves like the real table: one row per message and channel, holding the
+// status saved last.
+func (f *fakeStore) IsSettled(_ context.Context, messageID, channel string) (bool, error) {
 	f.hasCall++
 	if f.hasErr != nil {
 		return false, f.hasErr
 	}
+	status := ""
 	for _, n := range f.saved {
 		if n.MessageID == messageID && n.Channel == channel {
-			return true, nil
+			status = n.Status
 		}
 	}
-	return false, nil
+	return status == "delivered" || status == "skipped", nil
 }
 
 func (f *fakeStore) statuses() []string {
@@ -411,6 +413,44 @@ func TestHandleStillSkipsWhenTheRowExists(t *testing.T) {
 	}
 	if com.commits != 2 {
 		t.Errorf("commits = %d, want 2 (the duplicate is committed, not left dangling)", com.commits)
+	}
+}
+
+// Regression: any row used to count as "already handled". A message whose
+// retry was cut short by a crash has a "failed" row, and a replayed dead
+// letter has a "dlq" row. Both were skipped as duplicates and never arrived.
+func TestHandleSkipsOnlySettledMessages(t *testing.T) {
+	for _, tc := range []struct {
+		status string // the row an earlier attempt left behind
+		skip   bool
+	}{
+		{"delivered", true},
+		{"skipped", true},
+		{"failed", false},
+		{"dlq", false},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			proc := &scriptedProcessor{outcomes: []Outcome{OutcomeDelivered}}
+			r, _, st, com, _ := newTestRunner(t, proc)
+			ctx := context.Background()
+			scope := string(kbroker.ChannelWebhook)
+			if _, err := r.Idempotency.CheckScoped(ctx, scope, "msg-again"); err != nil {
+				t.Fatalf("seed claim: %v", err)
+			}
+			st.saved = []store.Notification{{MessageID: "msg-again", Channel: scope, Status: tc.status}}
+
+			run(ctx, r, testRecord(t, "msg-again", 0))
+
+			if skipped := proc.calls == 0; skipped != tc.skip {
+				t.Errorf("skipped = %v, want %v", skipped, tc.skip)
+			}
+			if last := st.saved[len(st.saved)-1].Status; !tc.skip && last != "delivered" {
+				t.Errorf("final status = %q, want delivered", last)
+			}
+			if com.commits != 1 {
+				t.Errorf("commits = %d, want 1", com.commits)
+			}
+		})
 	}
 }
 

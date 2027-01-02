@@ -13,7 +13,7 @@
 **Project context**: Nexus is a personal Go-based rebuild that grew out of themes I worked on during my internship at QAX Technology Group (奇安信科技集团); it is used both for continued learning and as a portfolio piece. No proprietary code, data, or business logic from the internship is reproduced here — the implementation and design trade-offs are entirely my own. Key capabilities exercised:
 - Message queue + priority queue design
 - Redis idempotency deduplication
-- Dead-letter queue + manual replay (replayed messages are not delivered within 24h of the failure, see README "Known Issues")
+- Dead-letter queue + manual replay
 - WebSocket real-time broadcast
 - Prometheus full-pipeline instrumentation
 - Full-stack deployment (Railway)
@@ -85,10 +85,10 @@ Permanent  → produce to nexus.dlq.<channel>.<priority>
 | `x-retry-count` in record header (not `x-death`) | Kafka has no built-in redelivery count; header is portable and survives DLQ round-trips |
 | `x-produced-at` preserved across retries + DLQ | e2e lag histogram measures true event age, not "time since last retry" |
 | Scoped Redis idempotency `msg:<channel>:<id>` | Fan-out event persists correctly in all three channels (bug fixed in Step 10 of MIGRATION.md) |
-| DLQ = separate topics + dedicated `nexus.replay` consumer group | Replay is a normal Kafka consume operation; no admin ops needed. The worker still skips replayed records as duplicates until the 24h Redis marker expires or is deleted |
+| DLQ = separate topics + dedicated `nexus.replay` consumer group | Replay is a normal Kafka consume operation; no admin ops needed. The worker lets replayed records through because a `dlq` row does not count as delivered |
 | Commit only up to a partition's oldest unfinished record (`kworker.offsetTracker`) + `BlockRebalanceOnPoll` + `OnPartitionsRevoked` wait | At-least-once across crashes, SIGTERM and rolling deploys. The pool finishes records in any order, and committing one tells Kafka that everything before it is done, so a record that committed itself would take a slower one in front of it along. Revocation blocks until the pool drains, and shutdown never bulk-commits — franz-go's "uncommitted" set is everything *polled*, including what the shutdown interrupted |
 | Outages of Redis, PostgreSQL or the broker are waited out in place | The consumer has already moved past the record and never fetches it again, so walking away would lose it. It keeps its pool slot and the call is repeated (250ms, doubling up to 4s), which also pauses the lane until the dependency is back. A dead letter that cannot be written counts as such an outage |
-| Duplicate skip confirmed against PostgreSQL, not just Redis | The Redis claim is taken *before* the work, so it only proves a worker started. A crash between `SETNX` and the row write would otherwise drop the message for the full 24h TTL. The check looks for any row, not its status, so a `failed` row from an earlier attempt also counts as done and a crash during a retry loses the message |
+| Duplicate skip confirmed against PostgreSQL, not just Redis | The Redis claim is taken *before* the work, so it only proves a worker started. A crash between `SETNX` and the row write would otherwise drop the message for the full 24h TTL. Only a `delivered` or `skipped` row counts as done (`store.IsSettled`): a `failed` row can mean a crash during a retry and a `dlq` row a replayed dead letter, and both still have to arrive |
 | Cache-aside `GET /notifications/{id}` (TTL 60s, scope=`by_id`) | Repeat lookups of the same recently-fanned-out msg are the hot pattern → 95% hit rate under load |
 | Three-stage tracing: `nexus_stage_{ingest,processing,delivery}_duration_seconds` + `nexus_event_e2e_lag_seconds` | Distinguishes producer-side / worker-side / downstream-side slowness in one dashboard |
 | Load test demo mode | Deterministic UI demo without k6 Cloud quota |
@@ -106,7 +106,7 @@ Permanent  → produce to nexus.dlq.<channel>.<priority>
 | POST | `/ops/loadtest/start` | Start load test (real or demo mode) |
 | GET | `/ops/loadtest/{run_id}` | Query load test result by run_id |
 | GET | `/ops/loadtest/latest` | Query the most recent load test result |
-| POST | `/dlq/replay` | Re-publish DLQ messages to the primary topic (accepts legacy AMQP-style name); not delivered within 24h of the failure |
+| POST | `/dlq/replay` | Re-publish DLQ messages to the primary topic (accepts legacy AMQP-style name) |
 
 ### 2.5 `/api/metrics/summary` Response Schema
 
@@ -239,7 +239,7 @@ CREATE INDEX notifications_created_at_idx ON notifications(created_at DESC);
 
 #### `/dlq` — Dead-Letter Queue
 - Displays DLQ counts per queue (sourced from metrics summary)
-- Replay button calls `POST /dlq/replay` (re-publishes; the worker skips the records as duplicates within 24h of the failure)
+- Replay button calls `POST /dlq/replay`
 - Refreshes notifications list after replay
 - Shows replay result via Toast
 
