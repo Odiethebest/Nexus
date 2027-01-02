@@ -69,8 +69,7 @@ kworker.Runner (one per lane, independent consumer group):
     1. Redis idempotency SETNX (key = msg:<channel>:<msg_id>, TTL=24h)
     2. Processor.Deliver (SMTP / WS broadcast / HTTP POST) → Outcome
     3. Persist to PostgreSQL (message_id, channel) upsert
-    4. CommitRecords (after the outcome is handled; at-least-once is the goal,
-       not yet met in every case, see README "Known Issues")
+    4. Commit the partition up to its oldest unfinished record (offsetTracker)
     │
     ▼ (on failure)
 Transient  → re-produce back to same topic w/ x-retry-count++, MaxRetries=3
@@ -87,7 +86,8 @@ Permanent  → produce to nexus.dlq.<channel>.<priority>
 | `x-produced-at` preserved across retries + DLQ | e2e lag histogram measures true event age, not "time since last retry" |
 | Scoped Redis idempotency `msg:<channel>:<id>` | Fan-out event persists correctly in all three channels (bug fixed in Step 10 of MIGRATION.md) |
 | DLQ = separate topics + dedicated `nexus.replay` consumer group | Replay is a normal Kafka consume operation; no admin ops needed. The worker still skips replayed records as duplicates until the 24h Redis marker expires or is deleted |
-| Manual `CommitRecords` after PG upsert + `BlockRebalanceOnPoll` + `OnPartitionsRevoked` wait | Aims at at-least-once across rolling deploys / SIGTERM, but does not fully reach it: records in a partition commit in the order they finish, so a restart can lose a slow in-flight record, and a record left uncommitted after an error is passed by the next commit (README "Known Issues"). Revocation blocks until the pool drains, and shutdown never bulk-commits — franz-go's "uncommitted" set is everything *polled*, so committing it would swallow records left uncommitted on purpose |
+| Commit only up to a partition's oldest unfinished record (`kworker.offsetTracker`) + `BlockRebalanceOnPoll` + `OnPartitionsRevoked` wait | At-least-once across crashes, SIGTERM and rolling deploys. The pool finishes records in any order, and committing one tells Kafka that everything before it is done, so a record that committed itself would take a slower one in front of it along. Revocation blocks until the pool drains, and shutdown never bulk-commits — franz-go's "uncommitted" set is everything *polled*, including what the shutdown interrupted |
+| Outages of Redis, PostgreSQL or the broker are waited out in place | The consumer has already moved past the record and never fetches it again, so walking away would lose it. It keeps its pool slot and the call is repeated (250ms, doubling up to 4s), which also pauses the lane until the dependency is back. A dead letter that cannot be written counts as such an outage |
 | Duplicate skip confirmed against PostgreSQL, not just Redis | The Redis claim is taken *before* the work, so it only proves a worker started. A crash between `SETNX` and the row write would otherwise drop the message for the full 24h TTL. The check looks for any row, not its status, so a `failed` row from an earlier attempt also counts as done and a crash during a retry loses the message |
 | Cache-aside `GET /notifications/{id}` (TTL 60s, scope=`by_id`) | Repeat lookups of the same recently-fanned-out msg are the hot pattern → 95% hit rate under load |
 | Three-stage tracing: `nexus_stage_{ingest,processing,delivery}_duration_seconds` + `nexus_event_e2e_lag_seconds` | Distinguishes producer-side / worker-side / downstream-side slowness in one dashboard |
