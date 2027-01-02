@@ -39,9 +39,9 @@ func (c *Client) Check(ctx context.Context, messageID string) (bool, error) {
 // per channel and worker restarts still dedupe within a scope.
 //
 // The entry it writes is a claim on the *attempt*, not a record of
-// success. A caller that ends an attempt without reaching a terminal
-// state (delivered / skipped / dead-lettered) must call Release, or the
-// next delivery of that message is silently skipped as a duplicate.
+// success. So false does not mean the message was delivered, only that
+// somebody started on it within the TTL. A caller that would skip the
+// message has to confirm that against a durable record first.
 func (c *Client) CheckScoped(ctx context.Context, scope, messageID string) (bool, error) {
 	if messageID == "" {
 		return true, nil
@@ -56,7 +56,7 @@ func (c *Client) CheckScoped(ctx context.Context, scope, messageID string) (bool
 // Release drops the claim taken by CheckScoped so the same (scope,
 // messageID) can be processed again. Used when an attempt is going to be
 // retried: the retry carries the same message_id, so without a release it
-// would fail the dedup check and be dropped instead of redelivered.
+// would look like a possible duplicate.
 //
 // Deleting a key that isn't there is not an error — Release is safe to
 // call on paths where the claim may never have been taken.

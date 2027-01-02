@@ -25,7 +25,7 @@ production-oriented backend engineering patterns:
 - WebSocket endpoint (`GET /ws`) for live event subscribers
 - Cache-aside read path in front of the notifications store
 - DLQ replay endpoint (`POST /dlq/replay`), which re-publishes to the primary
-  topic; see [Known gaps](#known-gaps)
+  topic
 - Consumer-lag sampler (`internal/kbroker.LagReader`, 3s cadence via `kadm`)
 - Load-test control endpoints (`/ops/loadtest/*`)
 - Operational endpoints: `/api/metrics/summary`, `/metrics`, `/health`
@@ -78,11 +78,12 @@ older clients calling `POST /dlq/replay` keep working.
    the idempotent producer; `Publish` returns once every fan-out target acks.
 3. The lane runner (`kworker.Runner.handle`) for each record:
    - observes `now - x-produced-at` into the e2e-lag histogram
-   - takes a Redis `SETNX` claim on `msg:<channel>:<id>` (TTL 24h)
+   - takes a Redis `SETNX` claim on `msg:<channel>:<id>` (TTL 24h); if it is
+     already held, asks PostgreSQL whether the message was delivered
    - dispatches via the channel `Processor`, which returns an `Outcome`
    - persists to PostgreSQL
-   - commits the offset after the outcome is handled. The goal is at-least-once
-     delivery; [Known gaps](#known-gaps) lists where it is not met
+   - is then finished, and the partition is committed up to its oldest
+     unfinished record; see [Delivery guarantee](#delivery-guarantee)
 4. The in-app processor broadcasts the raw event JSON to the WebSocket hub;
    the frontend reads it directly.
 
@@ -90,31 +91,62 @@ older clients calling `POST /dlq/replay` keep working.
 
 | Outcome | Behaviour |
 |---|---|
-| `Delivered` | persist `delivered`, commit |
-| `Skipped` | persist `skipped`, commit (e.g. no `webhook_url` in the payload) |
-| `TransientError`, budget remaining | persist `failed`, **release the idempotency claim**, back off 2s/4s/8s, re-produce to the same topic with `x-retry-count++`, commit |
-| `TransientError`, budget exhausted | produce to the DLQ topic, persist `dlq`, commit |
-| `PermanentError` | straight to the DLQ topic, persist `dlq`, commit |
-| Malformed JSON body | straight to the DLQ topic, commit (no row — the event never parsed) |
-| Duplicate (claim held **and** a row present in PostgreSQL, whatever its status) | commit, no new row |
-| Claim held but **no** row in PostgreSQL | reprocess — the previous holder died mid-flight |
+| `Delivered` | persist `delivered` |
+| `Skipped` | persist `skipped` (e.g. no `webhook_url` in the payload) |
+| `TransientError`, budget remaining | persist `failed`, release the idempotency claim, back off 2s/4s/8s, re-produce to the same topic with `x-retry-count++` |
+| `TransientError`, budget exhausted | produce to the DLQ topic, persist `dlq` |
+| `PermanentError` | straight to the DLQ topic, persist `dlq` |
+| Malformed JSON body | straight to the DLQ topic (no row — the event never parsed) |
+| Duplicate (claim held **and** a `delivered` or `skipped` row in PostgreSQL) | nothing left to do, no new row |
+| Claim held, but no row or a `failed` or `dlq` one | process — the previous holder died on the way, or this is a replay |
+| Redis, the PostgreSQL duplicate check or the broker fails | wait in place and repeat the call (250ms, doubling up to 4s) |
 
 `MaxRetries` is 3, so a record sees at most four delivery attempts.
 
-The claim release on the retry path is load-bearing: the re-produced record
-carries the same `message_id` into the same lane, so leaving the claim in
-place would make every retry fail the dedup check and be dropped as a
-duplicate.
+Webhook verdicts: 5xx and 429 are transient; other 4xx are permanent (the
+upstream is not going to start accepting it); a malformed URL is permanent.
 
-The claim is also not trusted on its own. It is taken *before* the work, so
-its presence proves only that some worker started. A worker killed between
-the `SETNX` and the row write (SIGKILL, OOM, eviction) leaves a claim with
-no row, and skipping on that basis would drop the message for the full 24h
-TTL. The duplicate path therefore confirms against PostgreSQL — a
-primary-key lookup, and only on that path. Two workers racing the same
-record can both conclude "not done" and both deliver; that is the right trade
-when the goal is at-least-once, and the `(message_id, channel)` upsert keeps
-history single-rowed regardless.
+The claim is not trusted on its own. It is taken *before* the work, so its
+presence proves only that some worker started. A worker killed on the way
+(SIGKILL, OOM, eviction) leaves a claim with no row, or with the `failed` row
+of an earlier attempt, and skipping on that basis would drop the message. The
+duplicate path therefore asks PostgreSQL whether the message was delivered — a
+primary-key lookup, and only on that path. Two workers racing the same record
+can both conclude "not done" and both deliver; that is the right trade for
+at-least-once, and the `(message_id, channel)` upsert keeps history
+single-rowed regardless.
+
+### Delivery guarantee
+
+Every accepted message is delivered at least once or ends up in its
+dead-letter topic. Two rules carry this:
+
+- **A partition is committed only up to its oldest unfinished record**
+  (`kworker.offsetTracker`). Committing an offset tells Kafka that everything
+  before it is done, but the pool finishes records in any order. If every
+  record committed itself, a fast one would take the slower one in front of it
+  along, and a restart would not bring the slower one back.
+- **The worker does not walk away from a record.** A running consumer fetches
+  each record once, so an abandoned one would not come back. During an outage
+  the record waits where it is. Only a shutdown ends the wait; the record is
+  then still uncommitted and goes to the next worker.
+
+What follows from them:
+
+- A message can be delivered twice, for example when the worker is killed
+  after the webhook answered but before the row was written. Receivers can
+  recognise a repeat by the `X-Nexus-Message-ID` header.
+- A slow record holds back the committed offset of its partition, not the
+  records behind it. After a crash those are fetched again and skipped as
+  duplicates.
+- Waiting records keep their pool slots, so an outage pauses the lane and the
+  backlog stays in Kafka.
+
+The guarantee covers the delivery, not the history: an outcome that cannot be
+written to PostgreSQL is only logged (README
+[Known Issues](../README.md#known-issues)).
+
+`internal/faultlab` checks the guarantee against the real worker binary.
 
 ### Rebalance and shutdown
 
@@ -124,30 +156,15 @@ working. An `OnPartitionsRevoked` hook therefore blocks the rebalance until
 in-flight records finish, so a partition never moves out from under a
 goroutine that is still processing it.
 
+That wait is normally a matter of seconds: a webhook times out after 10s and
+the longest retry backoff is 8s. During an outage it can outlast franz-go's
+60s rebalance timeout. The coordinator then reassigns the partitions without
+waiting, and a record can be delivered twice.
+
 On shutdown the runner drains in-flight and closes, but deliberately does
 not bulk-commit. franz-go refreshes its "uncommitted" set on every
-`PollFetches`, so committing it would also commit records the handler left
-uncommitted on purpose (a Redis error, a failed retry re-produce) and
-silently drop them. Every record that completed already committed its own
-offset.
-
-### Known gaps
-
-The rules above aim at at-least-once delivery. They do not cover these cases
-(details in the README [Known Issues](../README.md#known-issues)):
-
-- A record left uncommitted after a Redis or PostgreSQL error, or after a
-  failed retry re-produce, is not fetched again while the consumer keeps
-  running, and the next commit in the same partition moves the offset past it.
-- Records in a partition commit in the order they finish, so a restart can
-  lose a slow delivery that a later record has already committed past.
-- The duplicate check accepts any row, including a `failed` one, so a crash
-  during a retry attempt loses the message.
-- A replayed dead letter is skipped as a duplicate until its 24h Redis claim
-  expires.
-
-Webhook verdicts: 5xx and 429 are transient; other 4xx are permanent (the
-upstream is not going to start accepting it); a malformed URL is permanent.
+`PollFetches`, so committing it would also commit the records this shutdown
+interrupted and silently drop them.
 
 ## 5. Core Data Model
 
@@ -203,5 +220,7 @@ histogram measures true event age rather than time since the last attempt.
 
 Backlog is reported two ways: `nexus_consumer_lag_records{channel,priority}`
 (offset gap, sampled by the producer) and the e2e-lag histogram (event age).
+The offset gap also counts records that are finished but sit behind an
+unfinished one in their partition.
 
 See `RUNBOOK.md` for the metric-to-claim mapping and reproduction commands.

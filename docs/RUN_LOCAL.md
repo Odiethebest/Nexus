@@ -119,11 +119,17 @@ rate.
 go test ./...                                     # unit, no Docker needed
 go test -race ./...
 go test -tags=integration ./internal/integration/...   # needs Docker
+go test -tags=faultlab -count=1 ./internal/faultlab/   # needs PostgreSQL binaries, about a minute
 ```
 
 Integration tests spin up Redpanda and PostgreSQL via testcontainers and skip
 themselves when no Docker socket is present. Redis is faked with miniredis, so
 no container is needed for it.
+
+The fault tests cut Redis off, kill and stop a real worker mid-delivery, and
+replay a dead letter, then fail if any message was not delivered. They start
+and remove their own PostgreSQL and never read `.env`. Worker logs of the last
+run are in `$TMPDIR/nexus-faultlab-logs`.
 
 Frontend:
 

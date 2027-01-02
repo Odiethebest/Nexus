@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,23 +47,30 @@ func (p *scriptedProcessor) Deliver(context.Context, kbroker.Event, []byte) Outc
 type fakeRepublisher struct {
 	retries []*kgo.Record
 	dlq     []*kgo.Record
+	err     error // when set, both methods fail
 }
 
 // Retry/DLQ build their records through the production cloneWithRetry so
 // the header bookkeeping under test is the real thing.
 func (f *fakeRepublisher) Retry(_ context.Context, rec *kgo.Record, retryCount int) error {
+	if f.err != nil {
+		return f.err
+	}
 	f.retries = append(f.retries, cloneWithRetry(rec, rec.Topic, retryCount))
 	return nil
 }
 
 func (f *fakeRepublisher) DLQ(_ context.Context, rec *kgo.Record, dlqTopic string) error {
+	if f.err != nil {
+		return f.err
+	}
 	f.dlq = append(f.dlq, cloneWithRetry(rec, dlqTopic, MaxRetries))
 	return nil
 }
 
 type fakeStore struct {
 	saved   []store.Notification
-	hasErr  error // when set, HasNotification fails
+	hasErr  error // when set, IsSettled fails
 	hasCall int
 }
 
@@ -71,19 +79,21 @@ func (f *fakeStore) SaveNotification(_ context.Context, n store.Notification) er
 	return nil
 }
 
-// HasNotification answers from what SaveNotification has recorded, so the
-// fake behaves like the real primary-key lookup.
-func (f *fakeStore) HasNotification(_ context.Context, messageID, channel string) (bool, error) {
+// IsSettled answers from what SaveNotification has recorded, so the fake
+// behaves like the real table: one row per message and channel, holding the
+// status saved last.
+func (f *fakeStore) IsSettled(_ context.Context, messageID, channel string) (bool, error) {
 	f.hasCall++
 	if f.hasErr != nil {
 		return false, f.hasErr
 	}
+	status := ""
 	for _, n := range f.saved {
 		if n.MessageID == messageID && n.Channel == channel {
-			return true, nil
+			status = n.Status
 		}
 	}
-	return false, nil
+	return status == "delivered" || status == "skipped", nil
 }
 
 func (f *fakeStore) statuses() []string {
@@ -94,10 +104,28 @@ func (f *fakeStore) statuses() []string {
 	return out
 }
 
-type fakeCommitter struct{ commits int }
+type fakeCommitter struct {
+	onCommit func(rs []*kgo.Record) // runs before the commit takes effect
 
-func (f *fakeCommitter) CommitRecords(context.Context, ...*kgo.Record) error {
+	mu        sync.Mutex
+	commits   int
+	positions map[int32][]int64 // every committed offset, by partition
+}
+
+func (f *fakeCommitter) CommitRecords(_ context.Context, rs ...*kgo.Record) error {
+	if f.onCommit != nil {
+		f.onCommit(rs)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.commits++
+	if f.positions == nil {
+		f.positions = map[int32][]int64{}
+	}
+	for _, rec := range rs {
+		// The offset after the record, same as the real client.
+		f.positions[rec.Partition] = append(f.positions[rec.Partition], rec.Offset+1)
+	}
 	return nil
 }
 
@@ -129,9 +157,17 @@ func newTestRunner(t *testing.T, proc Processor) (*Runner, *fakeRepublisher, *fa
 		Republisher: repub,
 		Feed:        feed,
 		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
-		committer:   com,
+		offsets:     newTestTracker(com),
 		backoff:     func(int) time.Duration { return 0 },
+		outageWait:  func(int) time.Duration { return 0 },
 	}, repub, st, com, feed
+}
+
+// run takes a record through the runner the way the poll loop does,
+// including the commit.
+func run(ctx context.Context, r *Runner, rec *kgo.Record) {
+	r.offsets.begin(rec)
+	r.work(ctx, rec)
 }
 
 func testRecord(t *testing.T, msgID string, retryCount int) *kgo.Record {
@@ -234,8 +270,8 @@ func TestHandleDedupesRedeliveryOfSameRecord(t *testing.T) {
 	ctx := context.Background()
 
 	rec := testRecord(t, "msg-dupe", 0)
-	r.handle(ctx, rec)
-	r.handle(ctx, rec)
+	run(ctx, r, rec)
+	run(ctx, r, rec)
 
 	if proc.calls != 1 {
 		t.Fatalf("redelivery should be deduped: Deliver called %d times, want 1", proc.calls)
@@ -343,7 +379,7 @@ func TestHandleReprocessesWhenClaimIsHeldButNothingPersisted(t *testing.T) {
 		t.Fatalf("failed to pre-seed the orphaned claim (ok=%v err=%v)", ok, err)
 	}
 
-	r.handle(ctx, rec)
+	run(ctx, r, rec)
 
 	if proc.calls != 1 {
 		t.Fatalf("Deliver called %d times, want 1 — the orphaned claim must not suppress delivery", proc.calls)
@@ -363,8 +399,8 @@ func TestHandleStillSkipsWhenTheRowExists(t *testing.T) {
 	ctx := context.Background()
 	rec := testRecord(t, "msg-real-dupe", 0)
 
-	r.handle(ctx, rec) // writes the row and the claim
-	r.handle(ctx, rec) // redelivery: claim held AND row present
+	run(ctx, r, rec) // writes the row and the claim
+	run(ctx, r, rec) // redelivery: claim held AND row present
 
 	if proc.calls != 1 {
 		t.Fatalf("Deliver called %d times, want 1 — a confirmed duplicate must be skipped", proc.calls)
@@ -380,25 +416,155 @@ func TestHandleStillSkipsWhenTheRowExists(t *testing.T) {
 	}
 }
 
-// If the store cannot answer, skipping would be an unverified guess. Leave
-// the record uncommitted so a later poll retries it.
-func TestHandleLeavesRecordUncommittedWhenTheStoreLookupFails(t *testing.T) {
+// Regression: any row used to count as "already handled". A message whose
+// retry was cut short by a crash has a "failed" row, and a replayed dead
+// letter has a "dlq" row. Both were skipped as duplicates and never arrived.
+func TestHandleSkipsOnlySettledMessages(t *testing.T) {
+	for _, tc := range []struct {
+		status string // the row an earlier attempt left behind
+		skip   bool
+	}{
+		{"delivered", true},
+		{"skipped", true},
+		{"failed", false},
+		{"dlq", false},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			proc := &scriptedProcessor{outcomes: []Outcome{OutcomeDelivered}}
+			r, _, st, com, _ := newTestRunner(t, proc)
+			ctx := context.Background()
+			scope := string(kbroker.ChannelWebhook)
+			if _, err := r.Idempotency.CheckScoped(ctx, scope, "msg-again"); err != nil {
+				t.Fatalf("seed claim: %v", err)
+			}
+			st.saved = []store.Notification{{MessageID: "msg-again", Channel: scope, Status: tc.status}}
+
+			run(ctx, r, testRecord(t, "msg-again", 0))
+
+			if skipped := proc.calls == 0; skipped != tc.skip {
+				t.Errorf("skipped = %v, want %v", skipped, tc.skip)
+			}
+			if last := st.saved[len(st.saved)-1].Status; !tc.skip && last != "delivered" {
+				t.Errorf("final status = %q, want delivered", last)
+			}
+			if com.commits != 1 {
+				t.Errorf("commits = %d, want 1", com.commits)
+			}
+		})
+	}
+}
+
+// Regression: when one of these calls failed, the runner used to walk away
+// from the record without committing it and count on a later poll to bring it
+// back. None does, so the message was lost. Each case fails twice before the
+// dependency answers again.
+func TestHandleWaitsOutAnOutage(t *testing.T) {
+	down := errors.New("connection refused")
+	for _, tc := range []struct {
+		name    string
+		outcome Outcome
+		claimed bool // an earlier attempt still holds the claim
+		fail    func(mr *miniredis.Miniredis, repub *fakeRepublisher, st *fakeStore, err error)
+		want    string // what the history says in the end
+	}{
+		{"Redis", OutcomeDelivered, false, func(mr *miniredis.Miniredis, _ *fakeRepublisher, _ *fakeStore, err error) {
+			if err != nil {
+				mr.SetError(err.Error())
+			} else {
+				mr.SetError("")
+			}
+		}, "delivered"},
+		{"PostgreSQL", OutcomeDelivered, true, func(_ *miniredis.Miniredis, _ *fakeRepublisher, st *fakeStore, err error) { st.hasErr = err }, "delivered"},
+		{"retry topic", OutcomeTransientError, false, func(_ *miniredis.Miniredis, repub *fakeRepublisher, _ *fakeStore, err error) { repub.err = err }, "failed"},
+		{"dead-letter topic", OutcomePermanentError, false, func(_ *miniredis.Miniredis, repub *fakeRepublisher, _ *fakeStore, err error) { repub.err = err }, "dlq"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := &scriptedProcessor{outcomes: []Outcome{tc.outcome}}
+			r, repub, st, com, _ := newTestRunner(t, proc)
+			mr := miniredis.RunT(t)
+			rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			defer rdb.Close()
+			r.Idempotency = idempotency.New(rdb)
+			ctx := context.Background()
+			rec := testRecord(t, "msg-outage", 0)
+			if tc.claimed {
+				if _, err := r.Idempotency.CheckScoped(ctx, string(kbroker.ChannelWebhook), "msg-outage"); err != nil {
+					t.Fatalf("seed claim: %v", err)
+				}
+			}
+
+			failures := 0
+			r.outageWait = func(n int) time.Duration {
+				failures++
+				if com.commits != 0 {
+					t.Error("committed during the outage")
+				}
+				if n == 1 { // the second failure in a row
+					tc.fail(mr, repub, st, nil)
+				}
+				return 0
+			}
+			tc.fail(mr, repub, st, down)
+			run(ctx, r, rec)
+
+			if failures != 2 {
+				t.Errorf("gave up or stopped asking after %d failures, want 2", failures)
+			}
+			if proc.calls != 1 {
+				t.Errorf("Deliver called %d times, want 1: waiting must not repeat the delivery", proc.calls)
+			}
+			if got := st.statuses(); len(got) != 1 || got[0] != tc.want {
+				t.Errorf("persisted statuses = %v, want [%s]", got, tc.want)
+			}
+			if got := len(repub.retries) + len(repub.dlq); tc.want != "delivered" && got != 1 {
+				t.Errorf("%d records re-produced or dead-lettered, want 1", got)
+			}
+			if com.commits != 1 {
+				t.Errorf("commits = %d, want 1 once the outage is over", com.commits)
+			}
+		})
+	}
+}
+
+// A shutdown during an outage ends the wait. The record is not finished, so
+// it must stay uncommitted for the next worker, and so must everything after
+// it in the partition.
+func TestShutdownDuringAnOutageCommitsNothing(t *testing.T) {
 	proc := &scriptedProcessor{outcomes: []Outcome{OutcomeDelivered}}
 	r, _, st, com, _ := newTestRunner(t, proc)
-	ctx := context.Background()
+	ctx, shutdown := context.WithCancel(context.Background())
+	defer shutdown()
 
-	if _, err := r.Idempotency.CheckScoped(ctx, string(kbroker.ChannelWebhook), "msg-store-down"); err != nil {
+	stuck, later := testRecord(t, "msg-stuck", 0), testRecord(t, "msg-later", 0)
+	later.Offset = 1
+	if _, err := r.Idempotency.CheckScoped(ctx, string(kbroker.ChannelWebhook), "msg-stuck"); err != nil {
 		t.Fatalf("seed claim: %v", err)
 	}
 	st.hasErr = errors.New("postgres unavailable")
+	r.outageWait = func(int) time.Duration { shutdown(); return time.Hour }
 
-	r.handle(ctx, testRecord(t, "msg-store-down", 0))
+	r.offsets.begin(stuck)
+	r.offsets.begin(later)
+	r.work(context.Background(), later)
+	r.work(ctx, stuck)
 
-	if proc.calls != 0 {
-		t.Errorf("Deliver called %d times, want 0", proc.calls)
+	if proc.calls != 1 {
+		t.Errorf("Deliver called %d times, want 1 (the later record only)", proc.calls)
 	}
 	if com.commits != 0 {
-		t.Errorf("commits = %d, want 0 — an unverified skip is how messages disappear", com.commits)
+		t.Errorf("commits = %d, want 0: the older record never finished", com.commits)
+	}
+}
+
+func TestDefaultOutageWaitIsCapped(t *testing.T) {
+	want := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second}
+	for failures, w := range want {
+		if got := defaultOutageWait(failures); got != w {
+			t.Errorf("defaultOutageWait(%d) = %s, want %s", failures, got, w)
+		}
+	}
+	if got := defaultOutageWait(1000); got != 4*time.Second {
+		t.Errorf("defaultOutageWait(1000) = %s, want 4s", got)
 	}
 }
 

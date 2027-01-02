@@ -186,6 +186,33 @@ func TestStore_SaveAndGet_RoundTripsPriority(t *testing.T) {
 	}
 }
 
+// Only a finished delivery makes a second one a duplicate. A "failed" or
+// "dlq" row means the message has not arrived yet.
+func TestStore_IsSettled(t *testing.T) {
+	st := setupStore(t)
+	ctx := context.Background()
+
+	for status, want := range map[string]bool{
+		"delivered": true, "skipped": true, "failed": false, "dlq": false,
+	} {
+		if err := st.SaveNotification(ctx, store.Notification{
+			MessageID: "msg-" + status, Channel: "webhook", EventType: "order",
+			Status: status, Payload: []byte(`{}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := st.IsSettled(ctx, "msg-"+status, "webhook"); err != nil || got != want {
+			t.Errorf("IsSettled with a %q row = %v, %v; want %v", status, got, err, want)
+		}
+	}
+	if got, err := st.IsSettled(ctx, "msg-delivered", "email"); err != nil || got {
+		t.Errorf("IsSettled for another channel = %v, %v; want false", got, err)
+	}
+	if got, err := st.IsSettled(ctx, "msg-unknown", "webhook"); err != nil || got {
+		t.Errorf("IsSettled without a row = %v, %v; want false", got, err)
+	}
+}
+
 // An empty priority would satisfy NOT NULL but is worse than the documented
 // default, so the store normalises it.
 func TestStore_SaveNotification_DefaultsEmptyPriority(t *testing.T) {
