@@ -246,9 +246,8 @@ func TestPipeline_PublishDeliveredToDB(t *testing.T) {
 
 // A transient failure must survive the round-trip through the lane topic
 // and be delivered on the retry. This is the end-to-end counterpart to the
-// unit tests in kworker: the retry carries the same message_id, so the
-// idempotency claim has to be released before the record is re-produced or
-// the retry is silently skipped as a duplicate.
+// unit tests in kworker: the retry carries the same message_id and must not
+// be taken for a duplicate.
 func TestPipeline_TransientFailureIsRetriedThenDelivered(t *testing.T) {
 	if _, err := os.Stat("/var/run/docker.sock"); err != nil && os.Getenv("DOCKER_HOST") == "" {
 		t.Skip("docker not available")

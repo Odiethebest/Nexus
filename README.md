@@ -43,10 +43,10 @@ The system is split into two backend services:
 | Event ingestion | HTTP (`POST /events`) and gRPC (`Publish`) |
 | Priority routing | Per-lane topics `nexus.<channel>.<priority>` (9 primary + 9 DLQ) |
 | Producer durability | franz-go idempotent producer, `acks=all`, async batched `Produce` |
-| Consumer delivery | At-least-once is the design goal, not yet a guarantee: offsets are committed manually after each record is handled, with `BlockRebalanceOnPoll`, but errors and restarts can still lose messages (see [Known Issues](#known-issues)) |
+| Consumer delivery | At-least-once: a message may arrive twice, but it is not lost to an outage, a crash or a restart. A partition is committed only up to its oldest unfinished record, and outages of Redis, PostgreSQL or the broker are waited out. Checked by the [fault tests](./docs/RUN_LOCAL.md#8-test-commands) |
 | Idempotency | Redis `SETNX`, key scoped by channel: `msg:<channel>:<id>` |
 | Retry-with-backoff | `x-retry-count` header, exponential 2s/4s/8s, MaxRetries=3 → DLQ |
-| DLQ | Dedicated topics `nexus.dlq.<channel>.<priority>`; `POST /dlq/replay` re-publishes to the primary topic, but the worker skips the message as a duplicate for 24 hours after the failure (see [Known Issues](#known-issues)) |
+| DLQ | Dedicated topics `nexus.dlq.<channel>.<priority>`; `POST /dlq/replay` re-publishes to the primary topic with a fresh retry budget |
 | Cache-aside | `GET /notifications/{message_id}` → Redis (`cache:notif:v2:<id>`, TTL 60s) → PostgreSQL |
 | Three-stage tracing | Histograms `nexus_stage_{ingest,processing,delivery}_duration_seconds` + `nexus_event_e2e_lag_seconds` |
 | Delivery history | PostgreSQL `notifications` table, `PK (message_id, channel)` |
@@ -109,7 +109,7 @@ Effective parallelism per consumer group = `min(partition count, consumer instan
 
 - **Multi-channel asynchronous delivery** with independent worker logic per channel.
 - **Priority-aware queue lanes** (`high`, `normal`, `low`) across all channels.
-- **Dead-letter topics with a replay endpoint** (`POST /dlq/replay`). Replayed messages are not delivered within 24 hours of the failure; see [Known Issues](#known-issues).
+- **Dead-letter topics with a replay endpoint** (`POST /dlq/replay`).
 - **Load-test orchestration** with `real` (k6 upstream) and `demo` modes.
 - **Real-time operations UI** for dashboard metrics, live event feed, notifications, and DLQ controls.
 
@@ -125,7 +125,7 @@ Effective parallelism per consumer group = `min(partition count, consumer instan
 | `GET` | `/notifications` | List latest persisted notifications (short-TTL cached, scope=`list`) |
 | `GET` | `/notifications/{message_id}` | Cache-aside single-record lookup (scope=`by_id`, TTL 60s) |
 | `POST` | `/notifications/clear` | Clear notifications up to a cutoff timestamp |
-| `POST` | `/dlq/replay` | Re-publish messages from a dead-letter topic to the primary topic (not delivered within 24 hours of the failure, see [Known Issues](#known-issues)) |
+| `POST` | `/dlq/replay` | Re-publish messages from a dead-letter topic to the primary topic |
 | `POST` | `/ops/loadtest/start` | Start a load-test run (`demo` or `real`) |
 | `GET` | `/ops/loadtest/{run_id}` | Fetch a specific load-test run |
 | `GET` | `/ops/loadtest/latest` | Fetch the most recent load-test run |
@@ -222,7 +222,7 @@ On Railway, use a managed **Redpanda Cloud** dev cluster (Railway has no built-i
 | `KAFKA_TOPIC_PARTITIONS` | `12` |
 | `KAFKA_REPLICATION_FACTOR` | `3` (Redpanda Cloud dev clusters run 3 nodes) |
 
-Rolling updates are zero-downtime: Railway waits for the new instance to pass `/health` before killing the old one; on the Kafka side, consumer-group rebalance moves partitions between the old and new worker (see `RUNBOOK.md` for the exact validation procedure). Zero downtime does not mean zero message loss: a slow delivery still in progress when the worker restarts can be lost (see [Known Issues](#known-issues)).
+Rolling updates are zero-downtime: Railway waits for the new instance to pass `/health` before killing the old one; on the Kafka side, consumer-group rebalance moves partitions between the old and new worker (see `RUNBOOK.md` for the exact validation procedure). A delivery the old worker could not finish is picked up by the new one, so an endpoint may receive that message twice.
 
 For deeper deploy notes see [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md).
 
@@ -239,12 +239,7 @@ For deeper deploy notes see [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md).
 
 ## Known Issues
 
-At-least-once delivery and dead-letter replay are design goals. The current code does not fully meet them:
-
-- **A message that hits an error can be skipped for good.** When the Redis idempotency check, the PostgreSQL duplicate check, or the re-publish for a retry fails, `Runner.handle` (`internal/kworker/runner.go`) returns without committing and expects the record to be fetched again. The consumer has already moved past it, and the next commit in the same partition moves the offset past it too. In a local fault test with about 3 seconds of Redis downtime, more than a third of 400 published messages were never delivered, consumer lag read 0, and restarting the worker did not recover them.
-- **Restarting the worker can lose a slow delivery.** Records in one partition are processed concurrently, and each commits its own offset when it finishes (`Runner.Run`, `Runner.commit`). If a later record finishes first, its commit also covers the earlier one still in progress, so after a restart that earlier record is not fetched again. In a local test with a 3-second webhook followed by an instant one in the same partition, both `SIGTERM` and `SIGKILL` lost the slow delivery. A record waiting out its retry backoff is exposed in the same way.
-- **Replaying a dead letter does not deliver it within 24 hours of the failure.** `POST /dlq/replay` (`internal/replay/kafka.go`) re-publishes the record, but the Redis deduplication marker from the last failed attempt is still held and a `dlq` row already exists, so the worker counts the record as a duplicate and skips it. The response still counts it as replayed, and a second call does not pick it up again. Once the marker has expired (24 hours, `defaultTTL` in `internal/idempotency/idempotency.go`), a replayed message is processed normally. See the DLQ replay row in [RUNBOOK.md](./RUNBOOK.md) for a way to replay earlier.
-- **A crash during a retry can lose the message.** The first failed attempt writes a `failed` row to PostgreSQL. If the worker is killed during a later attempt, the redelivered record finds the Redis marker held and that row present. `HasNotification` (`internal/store/store.go`) checks only that a row exists, not its status, so the record is skipped as a duplicate: not delivered and not dead-lettered.
+- **Deliveries made while PostgreSQL is down are missing from the history.** The worker tries once to write the outcome (`Runner.recordOutcome` in `internal/kworker/runner.go`), logs a failure and moves on. In a local test with 3 seconds of PostgreSQL downtime all 400 messages were delivered, but the 150 published in those 3 seconds have no row in `notifications`.
 - **The default email sender is not a valid SMTP envelope address.** `EMAIL_FROM` defaults to `Nexus <no-reply@example.com>`, and `internal/mailer/mailer.go` passes the whole string to `MAIL FROM`, where only a bare address is allowed. The test server rejected it with `501 Syntax: MAIL FROM`; each such email is retried and then dead-lettered. Setting `EMAIL_FROM` to a bare address (`no-reply@example.com`) works.
 
 ---

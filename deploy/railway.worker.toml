@@ -13,12 +13,15 @@ startCommand = "/app/worker"
 # then waits for every in-flight record to finish before the partition
 # actually moves (kworker.Runner.awaitInflightBeforeRevoke) — so the new
 # owner never starts on a record the old one is still processing. The wait
-# is bounded by the slowest record, worst case one sleeping out the 8s
-# retry backoff, well inside franz-go's 60s rebalance timeout.
+# is bounded by the slowest record. Normally that is seconds (webhooks time
+# out after 10s, the longest retry backoff is 8s), well inside franz-go's
+# 60s rebalance timeout. During an outage of Redis, PostgreSQL or the broker
+# it can last longer; then the partition moves anyway and a record can be
+# delivered twice.
 #
 # On SIGTERM the runner drains in-flight and exits. It deliberately does
-# NOT bulk-commit on the way out: anything not individually committed is
-# meant to be redelivered.
+# NOT bulk-commit on the way out: whatever is still uncommitted is meant to
+# be redelivered.
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 5
 

@@ -102,10 +102,9 @@ check before the old one is sent `SIGTERM`.
 On the Kafka side the consumer group coordinator moves partitions from the old
 worker to the new one. The runner uses `BlockRebalanceOnPoll`, so revocation
 only happens between poll cycles, and on `SIGTERM` it waits for in-flight
-records before exiting. This does not guarantee that nothing is lost: a webhook
-request still in progress is cancelled and left uncommitted, and if a later
-record in the same partition has already committed, that message is not
-delivered (see [Known Issues](../README.md#known-issues)).
+records before exiting. A webhook request still in progress is cancelled. Its
+record stays uncommitted and the new worker delivers it, so that endpoint may
+receive the message twice.
 
 `RUNBOOK.md` documents the local proxy for this
 (`docker compose restart worker` under load) and the measured result.
